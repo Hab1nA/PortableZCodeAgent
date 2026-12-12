@@ -1,0 +1,25 @@
+<script>
+(function(){
+  var Orig=window.WebSocket;
+  // 最近一次 /ws 连接的状态；页面占用提示只据此判断，不额外发任何请求。
+  window.__sock={opened:false,gotData:false,closed:false,error:false};
+  function WSE(url,protocols){
+    var ws=protocols===undefined?new Orig(url):new Orig(url,protocols);
+    var isTty=typeof url==='string'&&url.indexOf('/ws')>=0;
+    if(isTty){
+      // ttyd 在进程退出后允许按回车重连，每次重连都重新计数，
+      // 避免上一轮连接留下的 gotData 掩盖新一轮的握手失败。
+      window.__sock={opened:false,gotData:false,closed:false,error:false};
+      var sock=window.__sock;
+      ws.addEventListener('open',function(){sock.opened=true});
+      ws.addEventListener('message',function(){sock.gotData=true});
+      ws.addEventListener('close',function(e){sock.closed=true;sock.closeCode=e.code});
+      ws.addEventListener('error',function(){sock.error=true});
+    }
+    return ws;
+  }
+  WSE.prototype=Orig.prototype;
+  WSE.CONNECTING=0;WSE.OPEN=1;WSE.CLOSING=2;WSE.CLOSED=3;
+  window.WebSocket=WSE;
+})();
+</script>

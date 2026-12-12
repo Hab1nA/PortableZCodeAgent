@@ -1,0 +1,140 @@
+<style>
+#pa-upload-fab{display:block;position:fixed;right:10px;top:46px;z-index:160;
+  padding:8px 12px;border-radius:9px;border:1px solid #3a3a3a;
+  background:rgba(20,20,20,.72);color:#cfd5df;font:12px/1 system-ui,sans-serif;
+  opacity:.35;cursor:pointer;touch-action:manipulation;
+  -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+#pa-upload-fab:hover,#pa-upload-fab:active{opacity:1}
+@media (pointer:coarse){#pa-upload-fab{display:none}}
+#pa-upload-input{position:fixed;left:-10000px;top:0;width:1px;height:1px;
+  opacity:0;pointer-events:none}
+#pa-upload-status{display:none;position:fixed;left:50%;z-index:600;
+  bottom:calc(70px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);
+  max-width:min(88vw,520px);padding:10px 14px;border-radius:10px;
+  border:1px solid #3a3a3a;background:rgba(20,20,20,.94);color:#cfe3ff;
+  font:13px/1.5 system-ui,sans-serif;text-align:center;
+  overflow-wrap:anywhere;-webkit-user-select:none;user-select:none}
+</style>
+<div id="pa-upload-fab" role="button" tabindex="0"
+     title="上传文件到工作目录">文件</div>
+<input id="pa-upload-input" type="file">
+<div id="pa-upload-status" role="status" aria-live="polite"></div>
+<script>
+(function(){
+  var tokenMeta=document.querySelector('meta[name="pa-control-token"]');
+  var portMeta=document.querySelector('meta[name="pa-upload-port"]');
+  var mainMeta=document.querySelector('meta[name="pa-main-port"]');
+  var maxMeta=document.querySelector('meta[name="pa-upload-max"]');
+  var token=tokenMeta&&tokenMeta.content?tokenMeta.content.trim():'';
+  var port=portMeta&&portMeta.content?parseInt(portMeta.content,10):0;
+  var mainPort=mainMeta&&mainMeta.content?parseInt(mainMeta.content,10):0;
+  var maxBytes=maxMeta&&maxMeta.content?parseInt(maxMeta.content,10):25000000;
+  var fab=document.getElementById('pa-upload-fab');
+  var input=document.getElementById('pa-upload-input');
+  var status=document.getElementById('pa-upload-status');
+  if(!fab||!input||!status) return;
+
+  // 没有 token/端口（旧页面/禁用上传），或者当前是只读观察端口：隐藏入口。
+  var readonly=(mainPort&&location.port&&String(mainPort)!==location.port);
+  if(!token||!port||readonly){
+    if(fab) fab.style.display='none';
+    if(input) input.style.display='none';
+    return;
+  }
+
+  var busy=false;
+  var hideTimer=null;
+  function show(msg,isError){
+    status.textContent=msg;
+    status.style.color=isError?'#ffb4b4':'#cfe3ff';
+    status.style.display='block';
+    clearTimeout(hideTimer);
+    if(!isError) hideTimer=setTimeout(function(){status.style.display='none';},4500);
+  }
+  function hide(){status.style.display='none';clearTimeout(hideTimer);}
+  function quotePath(p){
+    if(!/[\s'"]/.test(p)) return p;
+    return "'"+p.replace(/'/g,"'\\''")+"'";
+  }
+  function insertPath(p){
+    var t=window.term;
+    if(!t) return;
+    try{ t.focus(); }catch(e){}
+    try{
+      if(t._core&&t._core.coreService){
+        t._core.coreService.triggerDataEvent(quotePath(p)+' ',true);
+        show('已插入路径：'+p);
+      }
+    }catch(e){}
+  }
+  function pickup(){
+    if(busy) return;
+    try{ input.value=''; input.click(); }catch(e){}
+  }
+  function upload(file){
+    if(busy) return;
+    if(!file) return;
+    if(file.size>maxBytes){
+      show('文件过大（上限 '+(maxBytes/1048576).toFixed(1)+' MB）',true);
+      return;
+    }
+    busy=true;
+    show('读取文件…');
+    var reader=new FileReader();
+    reader.onerror=function(){busy=false;show('读取文件失败',true);};
+    reader.onload=function(){
+      var s=String(reader.result||'');
+      var comma=s.indexOf(',');
+      if(comma<0){busy=false;show('读取文件失败',true);return;}
+      var b64=s.slice(comma+1);
+      var url=location.protocol+'//'+location.hostname+':'+port+'/upload?token='+encodeURIComponent(token);
+      show('上传中…');
+      fetch(url,{
+        method:'POST',
+        headers:{'Content-Type':'text/plain'},
+        body:JSON.stringify({name:file.name,data:b64})
+      }).then(function(res){
+        return res.json().catch(function(){return {ok:false,error:'HTTP '+res.status};});
+      }).then(function(j){
+        busy=false;
+        if(!j||!j.ok){
+          show('上传失败：'+((j&&j.error)||'未知错误'),true);
+          return;
+        }
+        insertPath(j.rel||j.path);
+      }).catch(function(e){
+        busy=false;
+        show('上传失败：'+(e&&e.message?e.message:'网络错误'),true);
+      });
+    };
+    reader.readAsDataURL(file);
+  }
+
+  input.addEventListener('change',function(){
+    if(input.files&&input.files[0]) upload(input.files[0]);
+  });
+  fab.addEventListener('click',pickup);
+  fab.addEventListener('keydown',function(e){
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();pickup();}
+  });
+
+  // 触屏顶部按键条：插到“选择”和方向键之间。
+  var bar=document.querySelector('.vk');
+  if(bar){
+    var b=document.createElement('button');
+    b.type='button';
+    b.textContent='文件';
+    b.setAttribute('data-a','file');
+    b.setAttribute('aria-label','上传文件');
+    b.style.fontSize='16px';
+    b.addEventListener('pointerdown',function(e){e.preventDefault();pickup();});
+    var spacer=bar.querySelector('.sp');
+    if(spacer) bar.insertBefore(b,spacer);
+    else bar.appendChild(b);
+  }
+
+  // 测试入口
+  window.__paUpload=function(file){upload(file);};
+  window.__paUploadInsert=insertPath;
+})();
+</script>

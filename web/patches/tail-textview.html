@@ -1,0 +1,225 @@
+<style>
+/* 屏幕文本视图：把 xterm 当前可见屏幕导出为普通文本，交给浏览器原生
+   长按/拖选 + 系统复制。xterm 的 WebGL 画布本身无法用系统手势选中文本，
+   而直接在终端上抢长按又会破坏现有的“长按粘贴”菜单，所以单独用一层
+   可选择的文本视图，不改终端的触摸语义。 */
+#pa-tv-fab{display:block;position:fixed;right:10px;top:10px;z-index:160;
+  padding:8px 12px;border-radius:9px;border:1px solid #3a3a3a;
+  background:rgba(20,20,20,.72);color:#cfd5df;font:12px/1 system-ui,sans-serif;
+  opacity:.35;cursor:pointer;touch-action:manipulation;
+  -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+#pa-tv-fab:hover,#pa-tv-fab:active{opacity:1}
+/* 触屏设备用顶部按键条里的“选择”按钮，避免角落按钮挡住 TUI 内容 */
+@media (pointer:coarse){#pa-tv-fab{display:none}}
+#pa-tv{position:fixed;left:0;top:0;width:100%;height:100%;z-index:500;
+  display:flex;flex-direction:column;box-sizing:border-box;
+  background:#1e1e1e;color:#e6e6e6;font-family:system-ui,sans-serif}
+#pa-tv[hidden]{display:none!important}
+#pa-tv-head{display:flex;align-items:center;gap:8px;flex:0 0 auto;
+  padding:calc(6px + env(safe-area-inset-top,0px)) 10px 6px 14px;
+  border-bottom:1px solid #333;background:#141414}
+#pa-tv-title{font-size:14px;font-weight:600;white-space:nowrap}
+#pa-tv-hint{flex:1;min-width:0;font-size:11px;color:#8a94a4;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pa-tv-close{flex:0 0 auto;width:40px;height:40px;border:0;border-radius:10px;
+  background:#1f1f1f;color:#cfd5df;font-size:22px;line-height:1;
+  touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+#pa-tv-close:active{background:#333}
+#pa-tv-body{flex:1 1 auto;min-height:0;margin:0;padding:10px 14px 14px;
+  overflow:auto;-webkit-overflow-scrolling:touch;white-space:pre-wrap;
+  overflow-wrap:break-word;word-break:break-word;tab-size:4;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;
+  font-size:13px;line-height:1.55;
+  -webkit-user-select:text!important;user-select:text!important;
+  -webkit-touch-callout:default}
+#pa-tv-body:empty::before{content:"当前屏幕没有可复制的文本";color:#8a94a4}
+#pa-tv-foot{display:flex;gap:8px;flex:0 0 auto;
+  padding:8px 12px calc(8px + env(safe-area-inset-bottom,0px));
+  border-top:1px solid #333;background:#141414}
+#pa-tv-foot button{flex:1 1 0;height:44px;border-radius:10px;
+  border:1px solid #3a3a3a;background:#262626;color:#e0e0e0;font-size:14px;
+  touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+#pa-tv-foot button.primary{background:#2563eb;border-color:#2563eb;color:#fff}
+#pa-tv-foot button:active{filter:brightness(1.3)}
+#pa-tv-foot button:disabled{opacity:.45}
+</style>
+<div id="pa-tv-fab" role="button" tabindex="0"
+     title="查看并复制屏幕文本">文本</div>
+<div id="pa-tv" hidden role="dialog" aria-modal="true" aria-label="屏幕文本">
+  <div id="pa-tv-head">
+    <span id="pa-tv-title">屏幕文本</span>
+    <span id="pa-tv-hint">长按或拖选文字后复制</span>
+    <button type="button" id="pa-tv-close" aria-label="关闭">&#215;</button>
+  </div>
+  <pre id="pa-tv-body"></pre>
+  <div id="pa-tv-foot">
+    <button type="button" id="pa-tv-copy" class="primary">复制全部</button>
+    <button type="button" id="pa-tv-done">关闭</button>
+  </div>
+</div>
+<script>
+(function(){
+  var view = document.getElementById('pa-tv');
+  var body = document.getElementById('pa-tv-body');
+  var copyBtn = document.getElementById('pa-tv-copy');
+  var fab = document.getElementById('pa-tv-fab');
+  if(!view || !body || !copyBtn || !fab) return;
+
+  var snap = '';
+  var isOpen = false;
+  var copyTimer = null;
+
+  function snapshot() {
+    var t = window.term;
+    if(!t || !t.buffer || !t.buffer.active) return '';
+    try {
+      var b = t.buffer.active;
+      var y0 = b.baseY || 0;
+      var out = [];
+      for(var y = 0; y < t.rows; y++) {
+        var line = b.getLine(y0 + y);
+        if(!line) { out.push(''); continue; }
+        // trimRight：只去掉行尾补位空格，保留缩进
+        var s = line.translateToString(true);
+        // 终端自动折行的续行拼回同一逻辑行，避免复制出硬换行；
+        // TUI 自己按宽度排版的行不带 isWrapped，保持独立。
+        if(line.isWrapped && out.length) out[out.length - 1] += s;
+        else out.push(s);
+      }
+      // 去掉屏幕顶部/底部的整行空白，保留中间的空行
+      var a = 0, z = out.length;
+      while(a < z && !/\S/.test(out[a])) a++;
+      while(z > a && !/\S/.test(out[z - 1])) z--;
+      return out.slice(a, z).join('\n');
+    } catch(e) {
+      return '';
+    }
+  }
+
+  // 覆盖层贴合可见视口：软键盘弹出时 visualViewport 会缩小，
+  // 底部的复制/关闭按钮仍要保持可见。
+  function layout() {
+    var vv = window.visualViewport;
+    if(!vv) return;
+    view.style.top = (vv.offsetTop || 0) + 'px';
+    view.style.left = (vv.offsetLeft || 0) + 'px';
+    view.style.width = vv.width + 'px';
+    view.style.height = vv.height + 'px';
+  }
+
+  function openView() {
+    var t = window.term;
+    if(!t) return;
+    // 先取快照，再收软键盘：键盘收起会触发终端重排，视图内容保持不变
+    showText(snapshot(), '屏幕文本');
+  }
+
+  // 通用入口：屏幕快照和 OSC 52 剪贴板文本都复用它。
+  function showText(text, title) {
+    snap = text || '';
+    body.textContent = snap;
+    clearTimeout(copyTimer);
+    copyBtn.textContent = '复制全部';
+    copyBtn.disabled = !snap;
+    try {
+      var t = window.term;
+      var th = (t && t.options && t.options.theme) || {};
+      view.style.background = th.background || '#1e1e1e';
+      view.style.color = th.foreground || '#e6e6e6';
+    } catch(e) {}
+    var titleEl = document.getElementById('pa-tv-title');
+    if(titleEl) titleEl.textContent = title || '屏幕文本';
+    isOpen = true;
+    view.hidden = false;
+    body.scrollTop = 0;
+    layout();
+    try {
+      var ae = document.activeElement;
+      if(ae && ae.blur && ae !== document.body) ae.blur();
+    } catch(e) {}
+  }
+
+  function closeView() {
+    isOpen = false;
+    view.hidden = true;
+    body.textContent = '';
+    snap = '';
+    copyBtn.disabled = false;
+    clearTimeout(copyTimer);
+    copyBtn.textContent = '复制全部';
+  }
+
+  // 供 OSC 52 补丁等页面脚本复用文本框视图。
+  window.__paTextView = { showText: showText, open: openView, close: closeView };
+
+  // Clipboard API 只在安全上下文可用；本页通过 tailnet HTTP 访问，
+  // 正常情况下走 textarea + execCommand 回退。两者都需要用户手势。
+  function copyText(text, done) {
+    function fallback() {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;' +
+        'padding:0;border:0;outline:0;opacity:0;font-size:16px;line-height:1;';
+      document.body.appendChild(ta);
+      var ok = false;
+      try {
+        ta.focus({preventScroll: true});
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        ok = document.execCommand('copy');
+      } catch(e) {}
+      document.body.removeChild(ta);
+      done(!!ok);
+    }
+    if(navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        navigator.clipboard.writeText(text).then(function() { done(true); }, fallback);
+        return;
+      } catch(e) {}
+    }
+    fallback();
+  }
+
+  function flashCopy(ok) {
+    clearTimeout(copyTimer);
+    copyBtn.textContent = ok ? '已复制' : '复制失败';
+    copyTimer = setTimeout(function() { copyBtn.textContent = '复制全部'; }, 1400);
+  }
+
+  copyBtn.addEventListener('click', function() {
+    if(!snap) { flashCopy(false); return; }
+    copyText(snap, flashCopy);
+  });
+  document.getElementById('pa-tv-close').addEventListener('click', closeView);
+  document.getElementById('pa-tv-done').addEventListener('click', closeView);
+  fab.addEventListener('click', openView);
+  fab.addEventListener('keydown', function(e) {
+    if(e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openView(); }
+  });
+
+  // 虚拟按键条里的“选择”按钮（仅触屏设备显示）。在 pointerdown 阶段
+  // 处理，和 Esc/方向键一样阻止焦点转移，避免软键盘收起抢先触发重排。
+  var vkBtn = document.querySelector('.vk [data-a="text"]');
+  if(vkBtn) {
+    vkBtn.addEventListener('pointerdown', function(e) {
+      e.preventDefault();
+      openView();
+    });
+  }
+
+  if(window.visualViewport) {
+    var relayout = function() { if(isOpen) layout(); };
+    window.visualViewport.addEventListener('resize', relayout);
+    window.visualViewport.addEventListener('scroll', relayout);
+  }
+
+  document.addEventListener('keydown', function(e) {
+    if(e.key === 'Escape' && isOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeView();
+    }
+  }, true);
+})();
+</script>

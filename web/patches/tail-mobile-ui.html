@@ -1,0 +1,201 @@
+<style>
+.vk{display:none;font-family:system-ui,sans-serif}
+@media (pointer:coarse){
+  .vk{position:fixed;left:0;right:0;top:0;z-index:100;display:flex;
+    align-items:center;gap:6px;height:54px;padding:0 12px;background:#0c0c0c;
+    border-bottom:1px solid #333;box-sizing:content-box;
+    -webkit-user-select:none;user-select:none}
+  .vk button{flex:1;max-width:64px;height:44px;border:1px solid #3a3a3a;
+    border-radius:10px;background:#1b1b1b;color:#e0e0e0;font-size:18px;
+    line-height:1;padding:0;white-space:nowrap;box-sizing:border-box;
+    touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+  .vk button:active{background:#333}
+  /* 固定窄间隔：把宽度留给七个按钮（Esc/选择/文件/四个方向键） */
+  .vk .sp{flex:0 0 8px}
+  #terminal-container{height:calc(100% - 54px)!important;margin-top:54px}
+}
+html,body{overscroll-behavior:none!important}
+.xterm-viewport{overscroll-behavior:contain!important}
+</style>
+<div class="vk">
+  <button data-k="esc">Esc</button>
+  <button data-a="text" style="font-size:16px" aria-label="选择屏幕文本">选择</button>
+  <span class="sp"></span>
+  <button data-k="left">&#8592;</button>
+  <button data-k="down">&#8595;</button>
+  <button data-k="up">&#8593;</button>
+  <button data-k="right">&#8594;</button>
+</div>
+<script>
+(function(){
+  var vkbar=document.querySelector('.vk');
+  if(!vkbar)return;
+  var SEQ={esc:'\u001b',up:'\u001b[A',down:'\u001b[B',left:'\u001b[D',right:'\u001b[C'};
+  vkbar.addEventListener('pointerdown',function(e){
+    var b=e.target.closest('[data-k]');
+    if(!b)return;
+    e.preventDefault();  // 防焦点转移：输入法保持弹出
+    var t=window.__term;
+    if(t&&t._core&&t._core.coreService)t._core.coreService.triggerDataEvent(SEQ[b.dataset.k]);
+  });
+})();
+</script>
+<script>
+(function(){
+  var vv=window.visualViewport,bar=document.querySelector('.vk');
+  if(!vv||!bar)return;
+  var termEl=null,lastH=-1,refitT=null;
+  // 键盘判据：ih-vv 差值。地址栏收展时二者同步伸缩(差 0)，
+  // 键盘弹出时 ih 不动而 vv 缩小(实测差 326)，不会误判。
+  function kbOpen(){return window.innerHeight-vv.height>60}
+  function layout(){
+    if(!termEl)termEl=document.getElementById('terminal-container');
+    if(kbOpen()){
+      // 键条固定在页面顶部（与输入法无关）；终端显示区收到 API 可见底边。
+      // 顶部条占 54px，故终端高度 = vv 可见高度 - 54。无设备校准常数。
+      var t=vv.offsetTop+vv.height;
+      if(t<0)t=0;
+      if(termEl)termEl.style.setProperty('height',Math.max(0,t-54)+'px','important');
+    }else{
+      if(termEl)termEl.style.removeProperty('height');
+    }
+    // 高度变化后重排终端行列（ttyd 暴露 window.term.fit）
+    if(termEl){
+      var h=termEl.clientHeight;
+      if(lastH<0)lastH=h;
+      if(Math.abs(h-lastH)>8){
+        lastH=h;
+        clearTimeout(refitT);
+        refitT=setTimeout(function(){
+          try{if(window.term&&window.term.fit)window.term.fit()}catch(e){}
+        },60);
+      }
+    }
+  }
+  vv.addEventListener('resize',layout);
+  vv.addEventListener('scroll',layout);
+  layout();
+})();
+</script><script>
+(function(){
+  var ta=null,ch=null,core=null,patched=false;
+  function attach(){
+    ta=document.querySelector('.xterm-helper-textarea');
+    if(!ta||!window.term||!window.term._core)return false;
+    core=window.term._core;
+    ch=core._compositionHelper;
+    if(!ch)return false;
+    if(!patched){
+      patched=true;
+      // 记录“本次按键序列里 xterm 是否已经发送过数据”。
+      // 空格、Shift+字母等键在 keydown 里不会发送（xterm 留给 keypress），
+      // 部分 Android 输入法又会在 keydown 之后补发 input；这些 input 事件
+      // 只是同一次按键的浏览器回显，若这里再补发就会变成一按两遍。
+      // 因此只包住 xterm 的 keydown/keypress 同步发送路径，input 监听器
+      // 发现本次按键已发送过时只清空 textarea，不再重复发送。
+      var inKeyHandler=false,keySent=false;
+      var svc=core.coreService;
+      var origTrigger=svc.triggerDataEvent;
+      svc.triggerDataEvent=function(data,addToBuffer){
+        if(inKeyHandler)keySent=true;
+        return origTrigger.apply(this,arguments);
+      };
+      function wrapKey(name,reset){
+        var orig=core[name];
+        if(typeof orig!=='function')return;
+        core[name]=function(ev){
+          var prev=inKeyHandler;
+          inKeyHandler=true;
+          if(reset)keySent=false;
+          try{return orig.call(this,ev)}
+          finally{inKeyHandler=prev}
+        };
+      }
+      wrapKey('_keyDown',true);   // 新按键序列开始，重置标记
+      wrapKey('_keyPress',false); // 与 keydown 同一序列，只累加
+      // 中和病根：xterm 的整行 diff 发送路径，改为只清空（发送由下方监听器负责）
+      ch._handleAnyTextareaChanges=function(){this._textarea.value='';};
+      // 逐事件精确发送：仅在 xterm 快路径会跳过时接管（composed 且已见过 keydown）
+      ta.addEventListener('input',function(e){
+        if(ch._isComposing||ch._isSendingComposition)return;
+        if(!(e.composed&&core._keyDownSeen))return;
+        if(keySent){
+          // keydown/keypress 已经发送过同一按键的数据；input 是回显
+          ta.value='';
+          keySent=false;
+          return;
+        }
+        var it=e.inputType||'';
+        if(it==='insertText'&&e.data){
+          core.coreService.triggerDataEvent(e.data,true);
+        }else if(it==='deleteContentBackward'){
+          core.coreService.triggerDataEvent('\u007f',true);
+        }else if(it==='insertLineBreak'||it==='insertParagraph'){
+          core.coreService.triggerDataEvent('\r',true);
+        }else{
+          return; // 其他类型保持原状
+        }
+        ta.value='';
+      },true);
+      // 页面底色 = 终端主题底色：键盘收起/弹出时任何露底区域都与终端无缝
+      try{
+        var bg=(window.term.options&&window.term.options.theme&&window.term.options.theme.background)||'#2b2b2b';
+        document.documentElement.style.setProperty('background',bg,'important');
+        document.body.style.setProperty('background',bg,'important');
+      }catch(e){}
+    }
+    return true;
+  }
+  var iv=setInterval(function(){try{if(attach())clearInterval(iv)}catch(e){}},300);
+})();
+</script><script>
+(function(){
+  function show(){
+    if(document.getElementById('vk-busy'))return;
+    var meta=document.querySelector('meta[name="pa-control-token"]');
+    var token=meta&&meta.content?meta.content.trim():'';
+    var takeover=token
+      ?'<button id="vk-busy-takeover" style="margin-top:2px;padding:12px 28px;border:1px solid #4a4a4a;'+
+       'border-radius:10px;background:#262626;color:#e0e0e0;font-size:14px">强制接管</button>'+
+       '<div style="font-size:11px;color:#6f7887;line-height:1.7">接管会断开另一台设备的页面，但不会中断正在运行的 agent</div>'
+      :'';
+    var d=document.createElement('div');
+    d.id='vk-busy';
+    d.style.cssText='position:fixed;left:0;right:0;top:0;bottom:0;z-index:9999;background:'+
+      ((window.term&&window.term.options&&window.term.options.theme&&window.term.options.theme.background)||'#2b2b2b')+
+      ';color:#cdd5e0;display:flex;flex-direction:column;align-items:center;justify-content:center;'+
+      'gap:14px;font-family:system-ui,sans-serif;padding:32px;text-align:center';
+    d.innerHTML='<div style="font-size:17px;font-weight:600">终端会话暂不可用</div>'+
+      '<div style="font-size:13px;color:#8a94a4;line-height:1.8">同一时间仅支持一个设备显示，会话可能正被另一台设备使用；<br>'+
+      '若确认没有其他设备连接，也可能是终端服务尚未就绪，请稍后重试。<br>'+
+      '关闭另一台设备上的页面后点击下方按钮即可接管（会话与内容不会丢失）。</div>'+
+      '<button id="vk-busy-retry" style="margin-top:8px;padding:12px 28px;border:1px solid #3a3a3a;'+
+      'border-radius:10px;background:#1b1b1b;color:#e0e0e0;font-size:14px">重新连接</button>'+
+      takeover;
+    document.body.appendChild(d);
+    document.getElementById('vk-busy-retry').onclick=function(){location.reload()};
+    var tbtn=document.getElementById('vk-busy-takeover');
+    if(tbtn)tbtn.onclick=function(){
+      tbtn.disabled=true;
+      tbtn.textContent='正在接管…';
+      // 同源请求；ttyd 返回 404 但会把路径写进访问日志，watcher 据此动作。
+      try{fetch('/__pa_takeover_'+encodeURIComponent(token),{cache:'no-store'}).catch(function(){})}catch(e){}
+      setTimeout(function(){location.reload()},1500);
+    };
+  }
+  function check(){
+    var s=window.__sock;
+    if(!s)return;
+    if(s.gotData||s.opened){
+      // 已经握手成功：进程退出等情况交给 ttyd 自己的 “Connection Closed/
+      // Press ⏎ to Reconnect” 提示，不要误报成“被另一台设备占用”。
+      var d=document.getElementById('vk-busy');
+      if(d)d.remove();
+      return;
+    }
+    if(s.error||s.closed)show();
+  }
+  var iv=setInterval(check,1200);
+  setTimeout(check,5000);
+})();
+</script>

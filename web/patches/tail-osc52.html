@@ -1,0 +1,60 @@
+<script>
+(function(){
+  // TUI 的 /copy 通过 OSC 52 写剪贴板。ttyd 页面里的 xterm 不实现 OSC 52，
+  // 所以这里注册一个 handler：解码 base64 后复用“屏幕文本”视图，让用户
+  // 点一次“复制全部”（真实用户手势，HTTP 非安全上下文也能走 execCommand）。
+  var attached=false, tries=0;
+
+  function decodeUtf8(b64){
+    var bin;
+    try{ bin=atob(b64); }catch(e){ return ''; }
+    var bytes=new Uint8Array(bin.length);
+    for(var i=0;i<bin.length;i++) bytes[i]=bin.charCodeAt(i);
+    if(typeof TextDecoder!=='undefined'){
+      try{ return new TextDecoder('utf-8').decode(bytes); }catch(e){}
+    }
+    var s='';
+    for(var j=0;j<bytes.length;j++) s+=String.fromCharCode(bytes[j]);
+    try{ return decodeURIComponent(escape(s)); }catch(e){ return s; }
+  }
+
+  function showText(text){
+    if(window.__paTextView && window.__paTextView.showText){
+      window.__paTextView.showText(text, '剪贴板内容');
+      return true;
+    }
+    return false;
+  }
+
+  function handle(payload){
+    // xterm 传给 handler 的内容形如 "c;<base64>"，也兼容省略选择区的情况。
+    var idx=payload.indexOf(';');
+    var sel=idx>=0?payload.slice(0,idx):'c';
+    var data=idx>=0?payload.slice(idx+1):payload;
+    if(sel && sel!=='c') return false;   // primary selection 不处理
+    if(!data) return true;
+    if(data.length>4*1024*1024) return true; // 保护内存，超大内容忽略
+    var text=decodeUtf8(data);
+    if(!text) return true;
+    showText(text);
+    return true;
+  }
+
+  function attach(){
+    var t=window.term;
+    if(!t||!t.parser||typeof t.parser.registerOscHandler!=='function') return false;
+    if(t.__paOsc52Attached) return true;
+    var ok=false;
+    try{ ok=t.parser.registerOscHandler(52,handle); }catch(e){ ok=false; }
+    if(ok) t.__paOsc52Attached=true;
+    return !!ok;
+  }
+
+  var iv=setInterval(function(){
+    if(attach() || ++tries>40) clearInterval(iv);
+  },250);
+
+  // 测试入口：不依赖真实终端也能验证解码/视图逻辑。
+  window.__paOsc52Handle=handle;
+})();
+</script>

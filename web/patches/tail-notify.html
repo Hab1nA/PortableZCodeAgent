@@ -1,0 +1,61 @@
+<script>
+(function(){
+  // 1) turn 完成提示：TUI 在终端失焦时发 BEL（tmux 下 OSC 9 通常回退 BEL）。
+  //    手机浏览器收不到系统通知，这里用 Vibration API + 标题闪烁补足。
+  var bellIv=setInterval(function(){
+    var t=window.term;
+    if(!t||typeof t.onBell!=='function') return;
+    if(t.__paBellAttached) { clearInterval(bellIv); return; }
+    t.__paBellAttached=true;
+    try{
+      t.onBell(function(){
+        try{ if(navigator.vibrate) navigator.vibrate([160,80,160]); }catch(e){}
+        try{
+          var base=document.title;
+          document.title='\u2713 '+base;
+          setTimeout(function(){
+            if(document.title==='\u2713 '+base) document.title=base;
+          },4000);
+        }catch(e){}
+      });
+    }catch(e){}
+    clearInterval(bellIv);
+  },400);
+  setTimeout(function(){ clearInterval(bellIv); },15000);
+
+  // 2) 网络切换 / 回到前台时自动重连：只在“曾经成功连上过、现在断了”时
+  //    重载页面。占用他人会话（从未 opened）不自动刷，留给接管/手动重试。
+  function wasConnected(){
+    var s=window.__sock;
+    return !!(s && (s.opened||s.gotData));
+  }
+  function isDisconnected(){
+    var s=window.__sock;
+    return !!(s && (s.closed||s.error));
+  }
+  function textViewOpen(){
+    var tv=document.getElementById('pa-tv');
+    return !!(tv && !tv.hidden);
+  }
+  function maybeReload(reason){
+    if(!wasConnected() || !isDisconnected() || textViewOpen()) return false;
+    if(window.__paAutoReloading) return false;
+    var now=Date.now();
+    try{
+      var last=parseInt(sessionStorage.getItem('pa-auto-reload')||'0',10)||0;
+      if(now-last<8000) return false;
+      sessionStorage.setItem('pa-auto-reload',String(now));
+    }catch(e){}
+    window.__paAutoReloading=true;
+    setTimeout(function(){
+      try{ location.reload(); }catch(e){ window.__paAutoReloading=false; }
+    },400);
+    return true;
+  }
+  window.addEventListener('online',function(){ maybeReload('online'); });
+  document.addEventListener('visibilitychange',function(){
+    if(!document.hidden) maybeReload('visible');
+  });
+  window.__paMaybeReconnect=maybeReload;
+})();
+</script>

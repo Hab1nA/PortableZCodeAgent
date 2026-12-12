@@ -1,0 +1,23 @@
+# 运行态
+var/
+
+# 依赖（换机时用 npm ci 重新生成；离线包用 deploy/pack.sh 生成）
+app/node_modules/
+
+# 本机 ZCode 会话元数据
+.zcode/
+
+# 日志
+*.log
+
+# 构建产物：由 web/build-index.sh 生成，内含本机 takeover token，不能入库
+web/ttyd-index.html
+
+# 测试临时目录 / 离线包
+tests/tmp/
+dist/
+*.tar.gz
+
+# Python 缓存
+__pycache__/
+*.pyc

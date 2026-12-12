@@ -1,0 +1,187 @@
+<script>
+(function(){
+  // 信息流滚动补丁（桌面滚轮 + 触屏纵向滑动）。
+  //
+  // 背景：tmux 自己会占用外层 terminal 的 alternate screen，xterm.js 因此
+  // 永远没有 scrollback；信息流由 ZCode TUI 在 fullscreen 模式下的内部
+  // ScrollView 维护。页面滚动和 xterm 原生滚动都不能滚它，且前一个补丁必须
+  // 保持页面不滚动，才能让软键盘/地址栏布局稳定。
+  //
+  // 这里在页面 capture 阶段把用户手势翻译成 SGR 鼠标滚轮事件
+  // （\x1b[<64/65;x;yM），经 ttyd → tmux → TUI 的 ScrollView 滚动。
+  // tmux 必须保持 mouse off（launcher 已设置），否则会截获/改写这些事件。
+  // TUI 必须运行在 fullscreen 模式（launcher 传 ZCODE_TUI_MODE=fullscreen），
+  // regular 模式不启用鼠标上报，注入的滚轮会被忽略。
+  //
+  // tap、长按选择、横向滑动、多指手势、Ctrl/Shift+滚轮都不拦截。
+  var host = document.getElementById('terminal-container');
+  if(!host) return;
+
+  var SLOP = 10;           // 触屏纵向滑动判定阈值（px）
+  // 每个 SGR 滚轮事件在 TUI 里固定滚动 3 行（zcode 的 wheelScrollLines=3）。
+  // 触屏步进按“3 × 实际单元格高度（CSS px）”动态计算，做到 1:1：
+  // 手指移动多少像素，内容就滚动多少像素。单元格高度取 xterm 渲染尺寸，
+  // 兼容不同 fontSize/DPR；取不到时退回 54px（字号 16 的常见行高）。
+  var TOUCH_LINES_PER_EVENT = 3;
+  var TOUCH_STEP_FALLBACK = 54;
+  var WHEEL_STEP = 40;     // 每累计 40px 发一个滚轮事件（TUI 每事件滚动 3 行）
+  var LONG_PRESS_MS = 500;
+
+  var touching = false;
+  var decided = false;
+  var startX = 0;
+  var startY = 0;
+  var lastY = 0;
+  var touchAccum = 0;      // 跨手势保留未满一格的余量，保证长期 1:1
+  var touchStep = 0;
+  var lastMoveDir = 0;     // 上一个手势/移动的方向，用于反向时丢弃余量
+  var touchStart = 0;
+  var wheelAccum = 0;
+
+  function term() {
+    return window.term;
+  }
+
+function canScroll() {
+    var t = term();
+    // tmux 占用了外层 alternate screen，hasScrollback 在正常连接时恒为
+    // false；这里只确认 xterm 已就绪，避免在终端初始化前吞掉事件。
+    // （公开的 t.buffer.active 没有 hasScrollback，只能读内部 buffer。）
+    try {
+        return !!(t && t._core && t._core.buffer &&
+                  t._core.buffer.hasScrollback === false);
+    } catch(e) {
+        return false;
+    }
+}
+
+  function metrics() {
+    var t = term();
+    var screen = document.querySelector('.xterm-screen') ||
+                 document.querySelector('.xterm') || host;
+    var rect = screen.getBoundingClientRect();
+    // Terminal.cols/rows 是公开属性；buffer.* 仅作兜底，避免不同 xterm
+    // 版本上私有命名空间缺字段。
+    var cols = (t && t.cols) || (t && t.buffer && t.buffer.cols) || 80;
+    var rows = (t && t.rows) || (t && t.buffer && t.buffer.rows) || 24;
+    var cw = rect.width / cols || 8;
+    var ch = rect.height / rows || 18;
+    try {
+      var cell = t._core._renderService.dimensions.css.cell;
+      if(cell && cell.width > 0 && cell.height > 0) {
+        cw = cell.width;
+        ch = cell.height;
+      }
+    } catch(e) {}
+    return { rect: rect, cw: cw, ch: ch, cols: cols, rows: rows };
+  }
+
+  // dir: -1 = wheel up（看更早），+1 = wheel down（看更晚）
+  function sendWheel(dir, clientX, clientY) {
+    var t = term();
+    if(!t || !t._core || !t._core.coreService) return;
+    var m = metrics();
+    var x = Math.floor((clientX - m.rect.left) / m.cw) + 1;
+    var y = Math.floor((clientY - m.rect.top) / m.ch) + 1;
+    x = Math.max(1, Math.min(m.cols, x));
+    y = Math.max(1, Math.min(m.rows, y));
+    var button = dir < 0 ? 64 : 65;
+    try {
+      t._core.coreService.triggerDataEvent(
+        '\u001b[<' + button + ';' + x + ';' + y + 'M', true);
+    } catch(e) {}
+  }
+
+  function onWheel(e) {
+    // Ctrl+滚轮是浏览器缩放，Shift+滚轮是横向滚动，都不要抢
+    if(e.ctrlKey || e.shiftKey) return;
+    if(!e.deltaY || !canScroll()) return;
+    e.preventDefault();
+    if(e.stopPropagation) e.stopPropagation();
+
+    var m = metrics();
+    var pixels = e.deltaY;
+    if(e.deltaMode === 1) pixels *= m.ch;        // lines
+    else if(e.deltaMode === 2) pixels *= m.rect.height; // pages
+
+    wheelAccum += pixels;
+    while(Math.abs(wheelAccum) >= WHEEL_STEP) {
+      var dir = wheelAccum > 0 ? 1 : -1;
+      sendWheel(dir, e.clientX, e.clientY);
+      wheelAccum -= dir * WHEEL_STEP;
+    }
+  }
+
+  function onTouchStart(e) {
+    if(e.touches.length !== 1) { touching = false; return; }
+    var t = e.touches[0];
+    touching = true;
+    decided = false;
+    startX = t.clientX;
+    startY = t.clientY;
+    lastY = t.clientY;
+    // 不重置 touchAccum：上一手势不足一格的余量延续到下个手势，
+    // 多次滑动累计后严格 1:1（否则每次抬手都会丢掉最多 3 行）。
+    touchStep = 0;
+    touchStart = Date.now();
+  }
+
+  function onTouchMove(e) {
+    if(!touching) return;
+    if(e.touches.length !== 1) { touching = false; decided = false; return; }
+    var t = e.touches[0];
+    var dxTotal = t.clientX - startX;
+    var dyTotal = t.clientY - startY;
+    // 关键：用“本次 move 相对上一次的增量”，不能把从起点算起的总位移
+    // 反复加进累加器（否则事件数会随手势按平方增长，滚得飞快）。
+    var dyStep = t.clientY - lastY;
+    lastY = t.clientY;
+
+    if(!decided) {
+      // 长按多半是在选文本；横向手势交回浏览器
+      if(Date.now() - touchStart > LONG_PRESS_MS) { touching = false; return; }
+      if(Math.abs(dxTotal) > Math.abs(dyTotal) && Math.abs(dxTotal) > SLOP) { touching = false; return; }
+      if(Math.abs(dyTotal) < SLOP) return;
+      if(!canScroll()) { touching = false; return; }
+      decided = true;
+      // 1:1 步进 = 一个滚轮事件对应的 3 行 × 单行像素高度
+      var ch = 0;
+      try { ch = metrics().ch; } catch(e) {}
+      touchStep = ch > 0 ? Math.round(ch * TOUCH_LINES_PER_EVENT) : TOUCH_STEP_FALLBACK;
+      // 手势一开始就往反方向滑：丢弃上一轮余量，避免反向时的“空行程”。
+      // 注意比较的是“上一个手势的移动方向”，不能用余量符号判断——
+      // 同向滑动也可能留下反向的 overshoot 余量。
+      if(lastMoveDir !== 0 && ((dyStep > 0 ? 1 : -1) !== lastMoveDir)) touchAccum = 0;
+    }
+    if(decided && dyStep !== 0) lastMoveDir = dyStep > 0 ? 1 : -1;
+
+    if(!canScroll()) { touching = false; return; }
+    if(e.cancelable) e.preventDefault();
+    if(e.stopPropagation) e.stopPropagation();
+
+    touchAccum += dyStep;
+    // 四舍五入到最近的事件：越过半格就发，事件本身滚动整整一格。
+    // 这样单次滑动的绝对误差 ≤ 1.5 行，而不是“不足一格就丢掉”。
+    var emitAt = touchStep / 2;
+    while(Math.abs(touchAccum) >= emitAt) {
+      // 手指下滑 = 内容下移 = 看更早（wheel up）
+      var dir = touchAccum > 0 ? -1 : 1;
+      sendWheel(dir, t.clientX, t.clientY);
+      touchAccum -= (touchAccum > 0 ? touchStep : -touchStep);
+    }
+  }
+
+  function onTouchEnd() {
+    touching = false;
+    decided = false;
+    // touchAccum 有意保留，见 onTouchStart
+  }
+
+  // capture 阶段：抢在 xterm 自己的 wheel/touch 处理之前
+  host.addEventListener('wheel', onWheel, {passive: false, capture: true});
+  host.addEventListener('touchstart', onTouchStart, {passive: true, capture: true});
+  host.addEventListener('touchmove', onTouchMove, {passive: false, capture: true});
+  host.addEventListener('touchend', onTouchEnd, {passive: true, capture: true});
+  host.addEventListener('touchcancel', onTouchEnd, {passive: true, capture: true});
+})();
+</script>
