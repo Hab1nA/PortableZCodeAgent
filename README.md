@@ -276,6 +276,12 @@ mouse/focus、只读实例、接管 watcher、上传服务/health、crontab、su
   自动重连。
 
 浏览器测试使用 Playwright 缓存中的 Firefox，不需要系统安装 Chromium。
+第一次跑页面测试前安装对应浏览器（只影响测试环境）：
+
+```bash
+node app/node_modules/playwright-core/cli.js install firefox
+```
+
 本机没有 Android SDK/KVM，未运行 Android 模拟器；移动端行为用 Playwright
 的移动视口/touch 模拟 + 真实 ttyd/TUI 集成覆盖。若你有 Android 设备，直接
 打开主入口做一次真机冒烟即可。
